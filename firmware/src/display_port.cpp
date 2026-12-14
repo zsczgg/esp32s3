@@ -190,7 +190,27 @@ static lv_disp_draw_buf_t s_drawBuf;
 static lv_disp_drv_t      s_dispDrv;
 static lv_indev_drv_t     s_indevDrv;
 
+// ============================================================
+// 性能探针 —— 「卡」必须用数字定位，不能靠猜。
+//   调用间隔：display_task 两次调用之间的实际间隔，理想 5ms。
+//             这个数飙到几十 ms，说明主循环里有东西在堵。
+//   handler ：lv_timer_handler 单次耗时（含刷屏）。
+//   刷屏     ：一次 disp_flush 的耗时。
+//   读触摸   ：一次 getTouch（I2C 事务）的耗时。
+//   串口命令 perf 打印，perfreset 清零。
+// ============================================================
+static uint32_t s_pfTouchMax = 0, s_pfTouchSum = 0, s_pfTouchN = 0;
+static uint32_t s_pfFlushMax = 0, s_pfFlushSum = 0, s_pfFlushN = 0;
+static uint32_t s_pfTaskMax  = 0, s_pfTaskSum  = 0, s_pfTaskN  = 0;
+static uint32_t s_pfGapMax   = 0, s_pfGapSum   = 0, s_pfGapN   = 0;
+static uint32_t s_pfLastTaskUs = 0;
+static uint32_t s_pfLastWarnMs = 0;
+// 按住期间最长连续读空次数。这个数 >2 就说明驱动在乱报松手（INT 毛刺/总线干扰），
+// 是"要点好几次才命中"的直接证据。
+static uint16_t s_pfEmptyMax = 0;
+
 static void disp_flush(lv_disp_drv_t* drv, const lv_area_t* area, lv_color_t* px) {
+    uint32_t t0 = micros();
     const uint32_t w = area->x2 - area->x1 + 1;
     const uint32_t h = area->y2 - area->y1 + 1;
     s_lcd.startWrite();
@@ -198,37 +218,124 @@ static void disp_flush(lv_disp_drv_t* drv, const lv_area_t* area, lv_color_t* px
     s_lcd.writePixels(reinterpret_cast<lgfx::rgb565_t*>(px), w * h);
     s_lcd.endWrite();
     lv_disp_flush_ready(drv);
+
+    uint32_t dt = micros() - t0;
+    if (dt > s_pfFlushMax) s_pfFlushMax = dt;
+    s_pfFlushSum += dt; ++s_pfFlushN;
+}
+
+// 触摸坐标实测原始范围（串口 tpminmax 看，tpcal auto 据此拉伸）。
+static uint16_t s_tpMinX = 0xFFFF, s_tpMaxX = 0;
+static uint16_t s_tpMinY = 0xFFFF, s_tpMaxY = 0;
+
+// 触摸线性校准参数（存 NVS），默认 1:1 不拉伸
+static int16_t s_calXMin = 0, s_calXMax = SCREEN_W - 1;
+static int16_t s_calYMin = 0, s_calYMax = SCREEN_H - 1;
+static bool    s_calActive = false;
+
+static void touch_cal_load() {
+    Preferences p;
+    p.begin("cpb", true);
+    if (p.isKey("tp_cal")) {
+        int16_t v[4] = {0, SCREEN_W - 1, 0, SCREEN_H - 1};
+        if (p.getBytes("tp_cal", v, sizeof(v)) == sizeof(v) &&
+            v[1] > v[0] + 40 && v[3] > v[2] + 40) {
+            s_calXMin = v[0]; s_calXMax = v[1];
+            s_calYMin = v[2]; s_calYMax = v[3];
+            s_calActive = true;
+            Serial.printf("[TPCAL] 已加载 NVS 校准: x[%d..%d] y[%d..%d]\n",
+                          s_calXMin, s_calXMax, s_calYMin, s_calYMax);
+        }
+    }
+    p.end();
+}
+
+static inline uint16_t map_clamp(int32_t v, int32_t inMin, int32_t inMax, int32_t outMax) {
+    if (inMax <= inMin) return (uint16_t)constrain(v, 0, outMax);
+    int32_t m = (v - inMin) * outMax / (inMax - inMin);
+    if (m < 0) m = 0;
+    if (m > outMax) m = outMax;
+    return (uint16_t)m;
 }
 
 static void touch_read(lv_indev_drv_t* drv, lv_indev_data_t* data) {
 #if HAS_TOUCH
-    static uint16_t s_lastX = 0, s_lastY = 0;
-    static uint32_t s_lastLog = 0;
+    // 松手消抖：FT6336 走 I2C 轮询，偶发一次读失败 / INT 电平抖一下，
+    // 驱动就会返回 false。以前当作真松手直接报 RELEASED，LVGL 立刻取消
+    // 这一下点击 —— 手感就是"按了没反应"。这里要求连续 2 次读空才算松手。
+    static uint8_t  s_upCount = 0;
+    static bool     s_pressed = false;
+    static uint16_t s_anchorX = 0, s_anchorY = 0;   // 本次按下的落点锚
+    static uint16_t s_holdX = SCREEN_W / 2, s_holdY = SCREEN_H / 2;
+    static uint16_t s_emptyRun = 0;                 // 本次按住期间连续读空的次数
 
-    uint16_t x = 0, y = 0;
-    if (s_lcd.getTouch(&x, &y)) {
+    uint16_t rawX = 0, rawY = 0;
+    uint32_t t0  = micros();
+    bool     got = s_lcd.getTouch(&rawX, &rawY);
+    uint32_t dt  = micros() - t0;
+    if (dt > s_pfTouchMax) s_pfTouchMax = dt;
+    s_pfTouchSum += dt; ++s_pfTouchN;
+
+    if (got) {
+        if (s_emptyRun > s_pfEmptyMax) s_pfEmptyMax = s_emptyRun;
+        s_emptyRun = 0;
+        s_upCount  = 0;
+
+        // 先记录原始坐标范围，供 tpminmax / tpcal auto 使用
+        if (rawX < s_tpMinX) s_tpMinX = rawX;
+        if (rawX > s_tpMaxX) s_tpMaxX = rawX;
+        if (rawY < s_tpMinY) s_tpMinY = rawY;
+        if (rawY > s_tpMaxY) s_tpMaxY = rawY;
+
+        // 线性拉伸校准，消除边缘死区
+        uint16_t x = s_calActive ? map_clamp(rawX, s_calXMin, s_calXMax, SCREEN_W - 1) : rawX;
+        uint16_t y = s_calActive ? map_clamp(rawY, s_calYMin, s_calYMax, SCREEN_H - 1) : rawY;
+
+        if (!s_pressed) {           // 新的一下，记下落点
+            s_pressed = true;
+            s_anchorX = x; s_anchorY = y;
+        }
+
+        // 按住期间小幅抖动一律钳到落点：
+        // LVGL 判定点击是「按下命中的对象 == 松开命中的对象」。
+        // 手指按住时抖 10~20px，松开那一刻坐标一漂出按钮，这一下就白点了。
+        // 钳到落点后，松手坐标必然还在原按钮里 —— 这才是"点一次就中"的关键。
+        // 真滑动（偏离 >16px）不钳，锚点跟着走，滚动手势照常。
+        int dx = (int)x - (int)s_anchorX;
+        int dy = (int)y - (int)s_anchorY;
+        if (dx > -16 && dx < 16 && dy > -16 && dy < 16) {
+            x = s_anchorX; y = s_anchorY;
+        } else {
+            s_anchorX = x; s_anchorY = y;
+        }
+
         data->point.x = x;
         data->point.y = y;
         data->state   = LV_INDEV_STATE_PR;
+        s_holdX = x; s_holdY = y;
 
-        // 坐标调试：只在位置明显变化时打一行，避免刷屏。
-        // 手指点左上角却打出 x=300 这种，就是方向/映射反了。
         s_tpX = x; s_tpY = y;
         if (!s_tpDown) { s_tpDown = true; s_tpCount++; }   // 按下算一次，按住不重复计数
 
-        uint32_t now = millis();
-        if (now - s_lastLog > 120 &&
-            (abs((int)x - (int)s_lastX) > 8 || abs((int)y - (int)s_lastY) > 8)) {
-            s_lastLog = now; s_lastX = x; s_lastY = y;
-            Serial.printf("[TP] x=%u y=%u  (屏 %dx%d) 第%u次\n",
-                          x, y, (int)s_lcd.width(), (int)s_lcd.height(), (unsigned)s_tpCount);
-        }
+        // 这里【不】打串口：115200 下一行约 4~5ms，会实打实堵住触摸采样。
+        // 要看坐标用串口命令 tpminmax / tpcal。
+        return;
+    }
+
+    if (s_pressed) ++s_emptyRun;   // 只统计「按住期间」的读空，空闲时读空不算
+    if (s_upCount < 2) {          // 还确认不了是松手，沿用上一次坐标、继续算按下
+        ++s_upCount;
+        data->point.x = s_holdX;
+        data->point.y = s_holdY;
+        data->state = LV_INDEV_STATE_PR;
         return;
     }
 #endif
     data->state = LV_INDEV_STATE_REL;
-    s_tpDown = false;
+    s_tpDown  = false;
+    s_pressed = false;
 }
+
 
 bool display_init() {
     // ------------------------------------------------------------
@@ -316,11 +423,10 @@ bool display_init() {
 #endif
 
 #if HAS_TOUCH
-    // 触摸能不能用，用一次读取来判定：读到了值就认为通
+    touch_cal_load();
     {
         uint16_t tx = 0, ty = 0;
-        s_touchOk = s_lcd.getTouch(&tx, &ty) || true;   // 无触碰时返回 false 也算通
-        // 真正的判定放在界面里：用户点一下就知道
+        (void)s_lcd.getTouch(&tx, &ty);
     }
     s_touchOk = true;
 #else
@@ -348,13 +454,43 @@ void display_lvgl_init() {
     lv_indev_drv_init(&s_indevDrv);
     s_indevDrv.type      = LV_INDEV_TYPE_POINTER;
     s_indevDrv.read_cb   = touch_read;
-    s_indevDrv.scroll_limit = 6;
+    // 手指按下后，坐标移动超过 scroll_limit 像素，LVGL 就当成「你在滚动」，
+    // 直接把这一下 CLICKED 取消掉。
+    //   原来写 6 —— 比 LVGL 默认的 10 还严。FT6336 自身抖动就有 ±3px，
+    //   手指按下去的自然位移 5~15px，所以经常一点就变成滚动，手感极差。
+    // 这里放到 24：正常点击几乎不可能被判成滚动，真滑动照样能滚。
+    s_indevDrv.scroll_limit   = 24;
+    s_indevDrv.gesture_limit  = 60;   // 手势要移动更多才算（默认 50）
+    s_indevDrv.long_press_time = 450; // 长按判定 450ms
     lv_indev_drv_register(&s_indevDrv);
 }
 
 void display_task() {
     if (s_uiPaused) return;
+
+    // 记两次调用之间的真实间隔。理想 5ms（loop 里的 delay(5)）。
+    // 一旦飙到几十 ms，就说明 loop 被别的东西堵住了（串口打印、联网、刷屏）。
+    uint32_t nowUs = micros();
+    if (s_pfLastTaskUs) {
+        uint32_t gap = nowUs - s_pfLastTaskUs;
+        if (gap > s_pfGapMax) s_pfGapMax = gap;
+        s_pfGapSum += gap; ++s_pfGapN;
+        // 超过 25ms 就当场记一笔，不用等 perf 命令 —— 卡的那一下直接抓现行
+        // （40ms 抓不到那种"不算卡但手感钝"的情况）
+        uint32_t ms = millis();
+        if (gap > 25000 && ms - s_pfLastWarnMs > 800) {
+            s_pfLastWarnMs = ms;
+            Serial.printf("[PERF] 界面被堵 %lu ms（上一次刷新后隔了这么久）\n",
+                          (unsigned long)(gap / 1000));
+        }
+    }
+    s_pfLastTaskUs = nowUs;
+
+    uint32_t t0 = micros();
     lv_timer_handler();
+    uint32_t dt = micros() - t0;
+    if (dt > s_pfTaskMax) s_pfTaskMax = dt;
+    s_pfTaskSum += dt; ++s_pfTaskN;
 }
 
 void display_setBrightness(uint8_t v) {
@@ -536,172 +672,6 @@ void lcd_bl_test(int pin) {
         delay(1200);
     }
     Serial.println("[BLTEST] 结束（界面仍是暂停的，发 uiresume 恢复）");
-}
-
-// ============================================================
-// 原始 SPI 探针 —— 不用 LovyanGFX
-//
-// 为什么要绕过库：LGFX 的引脚全是编译期写死的，改一个 DC 就得重编重烧一次，
-// 每验证一个组合都要你来当"眼睛"，一轮就是几分钟。这里直接拿 Arduino 的
-// SPI 硬件口，DC 脚在运行时任意指定，一次烧录就能把所有候选跑完。
-//
-// 每一轮的节奏：黑 0.6s → 白 1.2s → 红 1.2s → 绿 1.2s → 蓝 1.2s
-// 只要某一轮看到颜色依次变化，那个 DC 脚就是对的。
-// ============================================================
-namespace rawspi {
-
-static int s_dc = -1;
-
-static inline void cmd(uint8_t c) {
-    digitalWrite(s_dc, LOW);
-    delayMicroseconds(3);
-    SPI.transfer(c);
-    delayMicroseconds(3);
-}
-static inline void dat(uint8_t d) {
-    digitalWrite(s_dc, HIGH);
-    delayMicroseconds(3);
-    SPI.transfer(d);
-    delayMicroseconds(3);
-}
-
-// ST7789 最小可用初始化：软复位 → 休眠出 → 16 位色 → MADCTL → 反色 → 开显示
-static void st7789_init(bool invert) {
-    cmd(0x01); delay(150);            // SWRESET
-    cmd(0x11); delay(150);            // SLPOUT
-    cmd(0x3A); dat(0x55); delay(10);  // COLMOD = 16bit
-    cmd(0x36); dat(0x00); delay(10);  // MADCTL 竖屏
-    if (invert) { cmd(0x21); } else { cmd(0x20); }
-    delay(10);
-    cmd(0x13); delay(10);             // NORON
-    cmd(0x29); delay(60);             // DISPON
-}
-
-// 充满整屏：面板原生 240x320
-static void fill(uint16_t color) {
-    cmd(0x2A);                        // CASET 0..239
-    dat(0x00); dat(0x00); dat(0x00); dat(0xEF);
-    cmd(0x2B);                        // RASET 0..319
-    dat(0x00); dat(0x00); dat(0x01); dat(0x3F);
-    cmd(0x2C);                        // RAMWR
-    digitalWrite(s_dc, HIGH);
-
-    static uint8_t line[240 * 2];
-    const uint8_t hi = (uint8_t)(color >> 8), lo = (uint8_t)(color & 0xFF);
-    for (int i = 0; i < 240; i++) { line[i * 2] = hi; line[i * 2 + 1] = lo; }
-    for (int y = 0; y < 320; y++) SPI.writePixels(line, sizeof(line));
-}
-
-// 只刷一行（用来画边框，判断几何是否铺满整屏）
-static void fillRow(int y, uint16_t color) {
-    cmd(0x2A);
-    dat(0x00); dat(0x00); dat(0x00); dat(0xEF);
-    cmd(0x2B);
-    dat(0x00); dat((uint8_t)(y >> 8)); dat((uint8_t)(y & 0xFF)); dat(0x00); dat((uint8_t)(y & 0xFF));
-    cmd(0x2C);
-    digitalWrite(s_dc, HIGH);
-    static uint8_t line[240 * 2];
-    const uint8_t hi = (uint8_t)(color >> 8), lo = (uint8_t)(color & 0xFF);
-    for (int i = 0; i < 240; i++) { line[i * 2] = hi; line[i * 2 + 1] = lo; }
-    SPI.writePixels(line, sizeof(line));
-}
-
-}  // namespace rawspi
-
-void lcd_raw_probe() {
-    s_uiPaused = true;                       // 停掉 LVGL，免得它把画面盖回来
-
-    // 只有一轮：把 I2C 那颗 0x18 全部输出拉高（前面的试验里，正是这一步之后
-    // 屏上才出现了亮带，说明它至少管着背光或 LCD 复位释放）
-    i2c_write(0x18, 0x03, 0x00);
-    i2c_write(0x18, 0x01, 0xFF);
-
-    // 候选 DC 脚：原厂寄存器转储里只有 10 和 18 被配成普通输出，
-    // 46 是第一轮刷出花屏时用的，一并留着做对照
-    // 一色一脚，看到哪种颜色就知道是哪个脚，不用数轮次
-    static const int  dcs[]  = {10, 18, 46};
-    static const uint16_t col[] = {0xF800, 0x07E0, 0x001F};   // 红 / 绿 / 蓝
-    static const char* nm[]  = {"红", "绿", "蓝"};
-    const int N = 3;
-
-    // 让 LGFX 先松开 SPI2，再自己接管 12/11
-    SPI.end();
-    delay(20);
-    SPI.begin(PIN_LCD_SCLK, -1, PIN_LCD_MOSI, -1);
-    SPI.beginTransaction(SPISettings(20000000, MSBFIRST, SPI_MODE0));
-
-    Serial.println("\n===== DC 定位：一色一脚 =====");
-    Serial.println("DC=GPIO10 → 红    DC=GPIO18 → 绿    DC=GPIO46 → 蓝   （各 5 秒）");
-
-    for (int i = 0; i < N; i++) {
-        rawspi::s_dc = dcs[i];
-        pinMode(rawspi::s_dc, OUTPUT);
-        digitalWrite(rawspi::s_dc, HIGH);
-        delay(5);
-
-        rawspi::st7789_init(true);
-        rawspi::fill(0x0000); delay(300);
-        rawspi::fill(col[i]);
-        Serial.printf("[DC=%d] 显示 %s，持续 5 秒\n", dcs[i], nm[i]);
-        delay(5000);
-
-        rawspi::fill(0x0000); delay(500);
-        pinMode(rawspi::s_dc, INPUT);   // 松手，避免两个脚同时抢 SPI
-        delay(300);
-    }
-
-    Serial.println("\n===== 结束，屏停在纯黑 =====");
-    Serial.println("看到的颜色：红=DC10  绿=DC18  蓝=DC46  什么都没看到=都不对");
-}
-
-// 把某个颜色「一直保持」在屏上，不设超时 —— 定时闪现人眼容易错过，
-// 这样用户什么时候看都行，也能拿手电筒、换角度细看
-void lcd_raw_paint(int dc, int cs, uint8_t r, uint8_t g, uint8_t b, bool frame,
-                   int rst) {
-    s_uiPaused = true;
-    i2c_write(0x18, 0x03, 0x00);
-    i2c_write(0x18, 0x01, 0xFF);
-
-    // 复位脚：面板的 RST 可能是 GPIO，也可能悬空。软复位在硬复位有效时无效，
-    // 所以先给一个低脉冲再拉高，把它彻底放开
-    if (rst >= 0) {
-        pinMode(rst, OUTPUT);
-        digitalWrite(rst, LOW);
-        delay(30);
-        digitalWrite(rst, HIGH);
-        delay(150);
-        Serial.printf("[RAW] RST=GPIO%d 已做过低脉冲\n", rst);
-    }
-
-    // 片选：面板的 CS 未必接地，可能是普通 GPIO。不拉低的话它会一直忽略数据
-    if (cs >= 0) {
-        pinMode(cs, OUTPUT);
-        digitalWrite(cs, LOW);
-        Serial.printf("[RAW] CS=GPIO%d 已拉低\n", cs);
-    }
-
-    SPI.end();
-    delay(20);
-    SPI.begin(PIN_LCD_SCLK, -1, PIN_LCD_MOSI, -1);
-    SPI.beginTransaction(SPISettings(20000000, MSBFIRST, SPI_MODE0));
-
-    rawspi::s_dc = dc;
-    pinMode(dc, OUTPUT);
-    digitalWrite(dc, HIGH);
-    delay(5);
-    rawspi::st7789_init(true);
-
-    uint16_t c = (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
-    rawspi::fill(0x0000);
-    rawspi::fill(c);
-    Serial.printf("[RAW] DC=%d 已填入 R=%u G=%u B=%u（保持不放）\n", dc, r, g, b);
-
-    if (frame) {
-        // 画一圈 10 像素黑边：能看见边就说明几何是对的、整屏都在刷
-        for (int y = 0; y < 10; y++)       rawspi::fillRow(y, 0x0000);
-        for (int y = 310; y < 320; y++)    rawspi::fillRow(y, 0x0000);
-        Serial.println("[RAW] 已加 10px 黑边（上下）");
-    }
 }
 
 // ============================================================
@@ -897,4 +867,113 @@ void display_touch_stat(uint16_t* x, uint16_t* y, uint32_t* n) {
 
 void display_touch_stat_reset() {
     s_tpX = 0xFFFF; s_tpY = 0xFFFF; s_tpCount = 0;
+}
+
+void display_touch_range_report() {
+    Serial.printf("[TPRANGE] x: %u ~ %u   y: %u ~ %u   (屏 %dx%d)\n",
+                  (unsigned)s_tpMinX, (unsigned)s_tpMaxX,
+                  (unsigned)s_tpMinY, (unsigned)s_tpMaxY,
+                  SCREEN_W, SCREEN_H);
+    if (s_tpMaxX == 0 && s_tpMaxY == 0) {
+        Serial.println("[TPRANGE] 还没有任何触摸记录，先在屏上贴着四边各划一下");
+        return;
+    }
+    // 屏宽 320 / 高 240，触摸最大值明显小于它就说明边上有死区
+    if (s_tpMaxX + 6 < SCREEN_W)
+        Serial.printf("[TPRANGE] 右边缺 %d px（触摸只到 %u）\n",
+                      SCREEN_W - s_tpMaxX, (unsigned)s_tpMaxX);
+    if (s_tpMinX > 6)
+        Serial.printf("[TPRANGE] 左边缺 %d px\n", (unsigned)s_tpMinX);
+    if (s_tpMaxY + 6 < SCREEN_H)
+        Serial.printf("[TPRANGE] 下边缺 %d px（触摸只到 %u）\n",
+                      SCREEN_H - s_tpMaxY, (unsigned)s_tpMaxY);
+    if (s_tpMinY > 6)
+        Serial.printf("[TPRANGE] 上边缺 %d px\n", (unsigned)s_tpMinY);
+}
+
+void display_touch_range_reset() {
+    s_tpMinX = 0xFFFF; s_tpMaxX = 0;
+    s_tpMinY = 0xFFFF; s_tpMaxY = 0;
+    Serial.println("[TPRANGE] 已清零，贴着四边划一遍再看 tpminmax 或发 tpcal auto");
+}
+
+void display_touch_cal_report() {
+    Serial.printf("[TPCAL] 状态=%s  映射 x[%d..%d]->0..%d  y[%d..%d]->0..%d\n",
+                  s_calActive ? "已启用" : "默认1:1",
+                  s_calXMin, s_calXMax, SCREEN_W - 1,
+                  s_calYMin, s_calYMax, SCREEN_H - 1);
+    display_touch_range_report();
+}
+
+void display_touch_cal_set(int xMin, int xMax, int yMin, int yMax) {
+    if (xMax <= xMin + 40 || yMax <= yMin + 40) {
+        Serial.println("[TPCAL] 参数无效（范围太小），用法: tpcal <xmin> <xmax> <ymin> <ymax>");
+        return;
+    }
+    s_calXMin = (int16_t)xMin;
+    s_calXMax = (int16_t)xMax;
+    s_calYMin = (int16_t)yMin;
+    s_calYMax = (int16_t)yMax;
+    s_calActive = true;
+
+    int16_t v[4] = {s_calXMin, s_calXMax, s_calYMin, s_calYMax};
+    Preferences p;
+    p.begin("cpb", false);
+    p.putBytes("tp_cal", v, sizeof(v));
+    p.end();
+    Serial.printf("[TPCAL] 已保存校准: x[%d..%d] y[%d..%d]（立即生效）\n",
+                  s_calXMin, s_calXMax, s_calYMin, s_calYMax);
+}
+
+bool display_touch_cal_auto() {
+    if (s_tpMinX == 0xFFFF || s_tpMaxX <= s_tpMinX + 40 ||
+        s_tpMinY == 0xFFFF || s_tpMaxY <= s_tpMinY + 40) {
+        Serial.println("[TPCAL] 采样范围不足：先用手指贴着屏幕四条边各划一遍，再发 tpcal auto");
+        return false;
+    }
+    display_touch_cal_set(s_tpMinX, s_tpMaxX, s_tpMinY, s_tpMaxY);
+    return true;
+}
+
+void display_touch_cal_reset() {
+    s_calXMin = 0; s_calXMax = SCREEN_W - 1;
+    s_calYMin = 0; s_calYMax = SCREEN_H - 1;
+    s_calActive = false;
+    Preferences p;
+    p.begin("cpb", false);
+    p.remove("tp_cal");
+    p.end();
+    Serial.println("[TPCAL] 已恢复默认 1:1 映射");
+}
+
+// ------------------------------------------------------------
+// 性能报告
+// ------------------------------------------------------------
+static void pfLine(const char* name, uint32_t sum, uint32_t n, uint32_t mx) {
+    if (n == 0) { Serial.printf("[PERF] %-8s 无数据\n", name); return; }
+    Serial.printf("[PERF] %-8s 平均 %6.1f ms   最大 %6.1f ms   n=%lu\n",
+                  name, (double)sum / n / 1000.0, (double)mx / 1000.0,
+                  (unsigned long)n);
+}
+
+void display_perf_report() {
+    pfLine("调用间隔", s_pfGapSum,   s_pfGapN,   s_pfGapMax);   // 想 ~5ms
+    pfLine("handler",  s_pfTaskSum,  s_pfTaskN,  s_pfTaskMax);
+    pfLine("刷屏",     s_pfFlushSum, s_pfFlushN, s_pfFlushMax);
+    pfLine("读触摸",   s_pfTouchSum, s_pfTouchN, s_pfTouchMax);
+    Serial.printf("[PERF] 按住期间最长连续读空 %u 次（>2 = 驱动在乱报松手）\n",
+                  (unsigned)s_pfEmptyMax);
+    Serial.println("[PERF] 判读：调用间隔 >>5ms = 主循环被堵；");
+    Serial.println("[PERF]       handler 常年 >20ms = 界面重绘太重；");
+    Serial.println("[PERF]       读触摸 >3ms = I2C 慢，会拖累采样。");
+}
+
+void display_perf_reset() {
+    s_pfTouchMax = s_pfTouchSum = s_pfTouchN = 0;
+    s_pfFlushMax = s_pfFlushSum = s_pfFlushN = 0;
+    s_pfTaskMax  = s_pfTaskSum  = s_pfTaskN  = 0;
+    s_pfGapMax   = s_pfGapSum   = s_pfGapN   = 0;
+    s_pfEmptyMax = 0;
+    s_pfLastTaskUs = 0;
+    Serial.println("[PERF] 已清零，去点几下屏幕再看 perf");
 }

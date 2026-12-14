@@ -258,7 +258,15 @@
   #define TOUCH_FT5X06      1
   #define PIN_TP_SDA        16
   #define PIN_TP_SCL        15
-  #define PIN_TP_IRQ        17
+  // ⚠ 这里故意设 -1（纯 I2C 轮询），不要改回 17。
+  //   原因：LovyanGFX 的 FT5x06 驱动只要 pin_int >= 0 就会用 INT 电平做门控——
+  //   每读一次触摸先看这个脚的高低，电平一变就写一次寄存器 0xA4；只要读到
+  //   "高"，当场 return 0（当作没触摸）。这个脚一旦有毛刺（板上未必真接到
+  //   FT6336 的 INT，也可能接的是别的信号），就会间歇性误报松手，LVGL 随即
+  //   取消这一下点击 —— 表现就是"有时候点一下就行，有时候要点好几次"。
+  //   我们本来就是 10ms 主动轮询，完全不需要 INT 省电。
+  //   只有确认这个脚确实接到了 FT6336 的 INT 且干净时，才考虑改回 17。
+  #define PIN_TP_IRQ        (-1)
   #define PIN_TP_RST        18
   #define TP_I2C_ADDR       0x38     // FT6336G 7 位地址
   #define TP_OFFSET_ROT     2        // 触摸坐标补偿：等效 r=(1+2)&3=3，即交换XY+X翻转

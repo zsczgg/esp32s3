@@ -33,15 +33,6 @@ void display_fill(uint8_t r, uint8_t g, uint8_t b);
 // 六色循环，每色 1 秒（红绿蓝白黑，黑会看不出，所以最后回到白）
 void display_color_cycle();
 
-// 原始 SPI 探针：绕开 LovyanGFX，用裸 ST7789 指令在候选 DC 脚上逐个刷色块
-// 用来判定「DC 到底是哪个脚」——不依赖库配置，也不依赖 init() 的返回值
-void lcd_raw_probe();
-
-// 把颜色一直保持在屏上（不超时），frame=true 时加 10px 黑边用于判断是否铺满
-// cs / rst >= 0 时分别当作片选（拉低）和复位脚（低脉冲后拉高）
-void lcd_raw_paint(int dc, int cs, uint8_t r, uint8_t g, uint8_t b, bool frame,
-                   int rst = -1);
-
 // 暂停/恢复 LVGL 刷新。测屏时必须暂停，否则界面会立刻把我刷的颜色盖掉
 void display_pause(bool paused);
 bool display_is_paused();
@@ -73,3 +64,15 @@ void display_toggle_invert();
 // 触摸统计：测试页显示手指坐标与点击次数
 void display_touch_stat(uint16_t* x, uint16_t* y, uint32_t* n);
 void display_touch_stat_reset();
+
+// 触摸实测坐标范围与线性校准（解决边缘死区）
+void display_touch_range_report();
+void display_touch_range_reset();
+void display_touch_cal_report();
+void display_touch_cal_set(int xMin, int xMax, int yMin, int yMax);
+bool display_touch_cal_auto();
+void display_touch_cal_reset();
+
+// 性能探针：界面卡不卡，用这三个数字定位（调用间隔 / handler / 刷屏 / 读触摸）
+void display_perf_report();
+void display_perf_reset();

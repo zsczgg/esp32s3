@@ -25,9 +25,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # 面单渲染器在上一级 tools/ 里
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 try:
-    from cpcl_to_pdf import cpcl_to_pdf
+    from cpcl_to_pdf import cpcl_to_pdf, cpcl_to_image, image_to_tspl
 except Exception as _e:      # tools 缺失时不影响代理其他功能
     cpcl_to_pdf = None
+    cpcl_to_image = None
+    image_to_tspl = None
     print(f"[warn] CPCL 渲染模块不可用: {_e}")
 
 # ============================ 配置 ============================
@@ -64,6 +66,12 @@ SAVE_DIR = Path(__file__).resolve().parent / "jobs"
 PDF_PRINT = False
 PDF_DPI = 400            # 重绘分辨率，400dpi 打 300dpi 机器够用且文件不大
 PDF_PAPER = None         # None=面单实际尺寸(72x100mm)；可填 "100x150" / "a4"
+
+# TSPL 标签机直打（将 CPCL 按目标 dpi 真矢量重绘后转 TSPL BITMAP RAW 直投）：
+#   TSPL_PRINT = True 时，自动按 TSPL_DPI（如 300）重绘并直打，同时仍存 PDF 备份
+TSPL_PRINT = False
+TSPL_DPI = 300
+TSPL_GAP_MM = 2.0
 
 # PDF 存到哪里 —— 还没定就留空，默认跟 .bin 一起放在 jobs/ 里。
 # 三种改法，任选一种（优先级从高到低）：
@@ -372,7 +380,7 @@ def handle_job(job_id: str, data: bytes):
     printer = resolve_printer()
     mode = MODE if MODE != "auto" else None
 
-    # 快递面单：CPCL 指令流 → 高分辨率重绘 → PDF
+    # 快递面单：CPCL 指令流 → 高分辨率重绘 → PDF / TSPL 直打
     if kind == "cpcl":
         if cpcl_to_pdf is None:
             log("✗ 缺 CPCL 渲染模块（tools/cpcl_to_pdf.py），仅存 .bin")
@@ -383,7 +391,15 @@ def handle_job(job_id: str, data: bytes):
         except Exception as e:
             log("✗ CPCL 转 PDF 失败:", e)
             return
-        if PDF_PRINT:
+        if TSPL_PRINT and cpcl_to_image and image_to_tspl:
+            try:
+                tspl_img, _ = cpcl_to_image(data, dpi=TSPL_DPI, paper=PDF_PAPER)
+                tspl_bytes = image_to_tspl(tspl_img, dpi=TSPL_DPI, gap_mm=TSPL_GAP_MM)
+                log(f"  已生成 TSPL 位图指令 ({len(tspl_bytes) // 1024} KB @{TSPL_DPI}dpi)")
+                raw_print(tspl_bytes, printer)
+            except Exception as e:
+                log("✗ TSPL 位图直打失败:", e)
+        elif PDF_PRINT:
             pdf_print(pdf_path, printer)
         else:
             log(f"  面单已存 PDF，未打印: {pdf_path}")
@@ -512,7 +528,12 @@ class Handler(BaseHTTPRequestHandler):
             with _job_lock:
                 buf = _job_buf.setdefault(job_id, bytearray())
                 buf += body
-            flush_job(job_id, f"收到终结段 seq={seq}")
+            # 异步渲染/打印，立刻给 ESP32 回 200，避免阻塞设备转发队列
+            threading.Thread(
+                target=flush_job,
+                args=(job_id, f"收到终结段 seq={seq}"),
+                daemon=True,
+            ).start()
         else:
             with _job_lock:
                 _job_buf.setdefault(job_id, bytearray()).extend(body)
@@ -526,7 +547,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     global PRINTER_NAME, MODE, SCALE, LISTEN_PORT
-    global DRY_RUN, PDF_DIR, PDF_DATE_TREE
+    global DRY_RUN, PDF_DIR, PDF_DATE_TREE, PDF_PRINT, TSPL_PRINT, TSPL_DPI
 
     import argparse
     ap = argparse.ArgumentParser(description="云打印盒 · 电脑端打印代理")
@@ -540,6 +561,12 @@ def main():
                     help="面单 PDF 存哪个目录，留空=跟 .bin 一起放 jobs/")
     ap.add_argument("--pdf-month", action="store_true",
                     help="PDF 按月份分文件夹（2026-11/）")
+    ap.add_argument("--pdf-print", action="store_true",
+                    help="生成 PDF 后自动静默打印")
+    ap.add_argument("--tspl-print", action="store_true",
+                    help="将 CPCL 重绘为高清位图并通过 TSPL RAW 直打标签机")
+    ap.add_argument("--tspl-dpi", type=int, default=TSPL_DPI,
+                    help="TSPL 标签机分辨率（203 或 300，默认 300）")
     ap.add_argument("--dry-run", action="store_true", help="只解析存盘，不真打")
     a, _ = ap.parse_known_args()
     PRINTER_NAME, MODE, SCALE, LISTEN_PORT = a.printer, a.mode, a.scale, a.port
@@ -547,6 +574,11 @@ def main():
     DRY_RUN = a.dry_run
     PDF_DIR = a.pdf_dir
     PDF_DATE_TREE = a.pdf_month
+    if a.pdf_print:
+        PDF_PRINT = True
+    if a.tspl_print:
+        TSPL_PRINT = True
+    TSPL_DPI = a.tspl_dpi
 
     log("=" * 52)
     log(" 云打印盒 · 电脑端打印代理")

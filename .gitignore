@@ -24,6 +24,10 @@ tp_log*.txt
 tp_raw*.txt
 ui_session.log
 
+# 云端服务的运行期数据：data/files/ 是真实面单，printbox.db 是任务库，
+# 里面同样有收件人信息，一律不入库。代码 server.py 入库，数据不入库。
+cloud-server/data/
+
 # ---------- 系统 ----------
 Thumbs.db
 .DS_Store

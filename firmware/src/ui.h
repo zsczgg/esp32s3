@@ -1,29 +1,40 @@
 /**
- * LVGL 界面
- * 只读 app_state 的快照来画，不直接碰蓝牙/WiFi 那层。
- * 需要改变设备行为的操作（切设备名、重连、重启）通过下面这组回调转给 main.cpp。
+ * LVGL 界面 v3.0（极简绘本卡通风 + 全套交互组件 + WiFi 扫描配网）
  */
 #pragma once
 #include <stdint.h>
 #include <Arduino.h>
+#include "config_store.h"
 
-// 由 main.cpp 实现
-void app_cycle_devname();     // 切到下一个预设设备名
-void app_reconnect_wifi();    // 重连 WiFi
-void app_reboot();            // 重启
-void app_set_forward(bool on); // 自动转发开关
-bool app_get_forward();
-String app_agent_str();       // "192.168.8.221:8765"
+#define WIFI_SCAN_MAX 12
+
+struct WifiApInfo {
+    char   ssid[33];
+    int8_t rssi;
+    bool   secured;
+};
+
+// 由 main.cpp 实现的非阻塞操作回调
+void        app_random_devname();
+void        app_reconnect_wifi();
+void        app_wifi_scan_start();
+void        app_wifi_connect(const char* ssid, const char* pass);
+int         app_wifi_get_scan(WifiApInfo* out, int maxN);
+void        app_reboot();
+void        app_set_output_mode(OutputMode m);
+void        app_set_auto_fallback(bool on);
+void        app_set_brightness(uint8_t v);
+void        app_set_voice(bool on, uint8_t vol);
+void        app_voice_test();
+void        app_trigger_resend(OutputMode target);
+void        app_resend_one_job(const char* filename, OutputMode target);
+void        app_delete_local_job(const char* filename);
+void        app_clear_local_jobs();
+String      app_pc_addr_str();
+String      app_cloud_host_str();
 
 void ui_init();
-void ui_update();             // 每帧调用，内部限流到 ~10Hz
-
-// 颜色校验页：常驻显示，点屏幕才返回主界面。
-// 不自动消失，不用赶时间看。
+void ui_update();
 void ui_show_color_page();
-
-// 切到测试页第 idx 屏（0~8，8 是灰阶）
 void ui_color_apply(int idx);
-
-// 打印 LVGL 内存池用量（池耗尽会 PANIC，是"点着点着重启"的常见原因）
 void ui_mem_report();
